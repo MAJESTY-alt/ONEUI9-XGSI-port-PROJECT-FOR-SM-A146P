@@ -1,0 +1,219 @@
+
+name: Compress XSGI One UI 9 GSI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  compress:
+    name: Download and compress XSGI
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/chromium \
+            /usr/local/share/powershell \
+            /opt/hostedtoolcache/CodeQL
+
+          echo "Available storage:"
+          df -h /
+
+      - name: Install tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            --no-install-recommends \
+            zstd wget coreutils file
+
+      - name: Download and verify original GSI
+        shell: bash
+        env:
+          SOURCE_URL: https://sourceforge.net/projects/shortgsi/files/One%20UI/One%20UI%209/XSGI_A17_UI9.img/download
+          EXPECTED_SHA256: 5cd7c89e54a3fd6b5513ab814bb3d8be30a67c0306f9148dc0d4828295477366
+
+        run: |
+          set -Eeuo pipefail
+
+          IMG="$RUNNER_TEMP/XSGI_A17_UI9.img"
+          OUT="$GITHUB_WORKSPACE/dist"
+
+          mkdir -p "$OUT"
+
+          AVAILABLE_BYTES=$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          REQUIRED_BYTES=$((12 * 1024 * 1024 * 1024))
+
+          if (( AVAILABLE_BYTES < REQUIRED_BYTES )); then
+            echo "ERROR: Less than 12 GiB of free storage."
+            df -h "$RUNNER_TEMP"
+            exit 1
+          fi
+
+          echo "Downloading XSGI_A17_UI9.img..."
+
+          wget \
+            --progress=dot:giga \
+            --tries=5 \
+            --timeout=30 \
+            --read-timeout=60 \
+            --max-redirect=20 \
+            -O "$IMG" \
+            "$SOURCE_URL"
+
+          test -s "$IMG"
+
+          echo "Checking downloaded image..."
+
+          FILE_TYPE=$(file -b "$IMG")
+          echo "$FILE_TYPE"
+
+          if echo "$FILE_TYPE" | grep -qiE 'HTML|XML document'; then
+            echo "ERROR: Download returned a webpage instead of an image."
+            exit 1
+          fi
+
+          ACTUAL_SHA256=$(sha256sum "$IMG" | awk '{print $1}')
+
+          echo "Expected: $EXPECTED_SHA256"
+          echo "Actual:   $ACTUAL_SHA256"
+
+          if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "ERROR: Original image checksum mismatch!"
+            exit 1
+          fi
+
+          IMAGE_BYTES=$(stat -c%s "$IMG")
+
+          echo "Original image verified."
+          echo "Original size: $IMAGE_BYTES bytes"
+
+          printf '%s  XSGI_A17_UI9.img\n' \
+            "$EXPECTED_SHA256" > "$OUT/original.sha256"
+
+      - name: Compress with Zstandard and split
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          IMG="$RUNNER_TEMP/XSGI_A17_UI9.img"
+          OUT="$GITHUB_WORKSPACE/dist"
+
+          echo "Starting Zstandard compression..."
+
+          zstd -T2 -12 --check -c "$IMG" |
+            split \
+              --bytes=1800M \
+              --numeric-suffixes=0 \
+              --suffix-length=3 \
+              - "$OUT/XSGI_A17_UI9.img.zst.part-"
+
+          shopt -s nullglob
+
+          PARTS=( "$OUT"/XSGI_A17_UI9.img.zst.part-* )
+
+          if (( ${#PARTS[@]} == 0 )); then
+            echo "ERROR: No compressed parts were generated."
+            exit 1
+          fi
+
+          COMPRESSED_BYTES=$(du -cb "${PARTS[@]}" | tail -n 1 | awk '{print $1}')
+          ORIGINAL_BYTES=$(stat -c%s "$IMG")
+
+          echo "Original:   $ORIGINAL_BYTES bytes"
+          echo "Compressed: $COMPRESSED_BYTES bytes"
+          echo "Parts:      ${#PARTS[@]}"
+
+          if (( COMPRESSED_BYTES >= ORIGINAL_BYTES )); then
+            echo "ERROR: Compression did not reduce the image size."
+            exit 1
+          fi
+
+          COMPRESSED_SHA=$(cat "${PARTS[@]}" | sha256sum | awk '{print $1}')
+
+          printf '%s  XSGI_A17_UI9.img.zst\n' \
+            "$COMPRESSED_SHA" > "$OUT/compressed.sha256"
+
+          echo "Verifying decompression against original..."
+
+          ROUNDTRIP_SHA=$(
+            cat "${PARTS[@]}" |
+            zstd -d -c |
+            sha256sum |
+            awk '{print $1}'
+          )
+
+          if [[ "$ROUNDTRIP_SHA" != "$EXPECTED_SHA256" ]]; then
+            echo "ERROR: Compression verification failed!"
+            exit 1
+          fi
+
+          echo "Compression and integrity verification passed!"
+
+          cat > "$OUT/README.txt" <<EOF
+          XSGI ONE UI 9 - COMPRESSED IMAGE
+
+          Original: XSGI_A17_UI9.img
+          Compression: Zstandard
+          Compression level: 12
+
+          Original size: $ORIGINAL_BYTES bytes
+          Compressed size: $COMPRESSED_BYTES bytes
+          Number of parts: ${#PARTS[@]}
+
+          Original SHA256:
+          $EXPECTED_SHA256
+
+          Compressed SHA256:
+          $COMPRESSED_SHA
+
+          TERMUX EXTRACTION:
+
+          1. Download ALL .part files and original.sha256.
+          2. Install zstd:
+             pkg install zstd coreutils
+
+          3. Enter the download folder.
+
+          4. Extract directly from the split archives:
+             cat XSGI_A17_UI9.img.zst.part-* | zstd -d -T2 -o XSGI_A17_UI9.img -
+
+          5. Verify the extracted image:
+             sha256sum -c original.sha256
+
+          The extracted image must match the original SHA256.
+          EOF
+
+          echo "Generated files:"
+          ls -lh "$OUT"
+
+      - name: Publish private GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+
+          TAG="xsgi-oneui9-zstd-${GITHUB_RUN_ID}"
+
+          echo "Publishing compressed image..."
+
+          gh release create "$TAG" \
+            "$GITHUB_WORKSPACE"/dist/* \
+            --target "$GITHUB_SHA" \
+            --title "XSGI One UI 9 - Compressed Image" \
+            --notes-file "$GITHUB_WORKSPACE/dist/README.txt" \
+            --prerelease
+
+          echo "Release created successfully."
+          echo "Tag: $TAG"
+          echo "Repository: $GITHUB_REPOSITORY"
