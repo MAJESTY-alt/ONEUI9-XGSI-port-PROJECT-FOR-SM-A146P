@@ -13,9 +13,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
+    env:
+      SOURCE_URL: https://sourceforge.net/projects/shortgsi/files/One%20UI/One%20UI%209/XSGI_A17_UI9.img/download
+      EXPECTED_SHA256: 5cd7c89e54a3fd6b5513ab814bb3d8be30a67c0306f9148dc0d4828295477366
+
     steps:
       - name: Free runner disk space
-        shell: bash
         run: |
           sudo rm -rf \
             /usr/local/lib/android \
@@ -25,41 +28,34 @@ jobs:
             /usr/local/share/powershell \
             /opt/hostedtoolcache/CodeQL
 
-          echo "Available storage:"
           df -h /
 
-      - name: Install tools
-        shell: bash
+      - name: Install compression tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            --no-install-recommends \
+          sudo apt-get install -y --no-install-recommends \
             zstd wget coreutils file
 
-      - name: Download and verify original GSI
+      - name: Download original GSI
         shell: bash
-        env:
-          SOURCE_URL: https://sourceforge.net/projects/shortgsi/files/One%20UI/One%20UI%209/XSGI_A17_UI9.img/download
-          EXPECTED_SHA256: 5cd7c89e54a3fd6b5513ab814bb3d8be30a67c0306f9148dc0d4828295477366
-
         run: |
           set -Eeuo pipefail
 
           IMG="$RUNNER_TEMP/XSGI_A17_UI9.img"
-          OUT="$GITHUB_WORKSPACE/dist"
 
-          mkdir -p "$OUT"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
 
-          AVAILABLE_BYTES=$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
-          REQUIRED_BYTES=$((12 * 1024 * 1024 * 1024))
+          echo "Checking available storage..."
+          df -h "$RUNNER_TEMP"
 
-          if (( AVAILABLE_BYTES < REQUIRED_BYTES )); then
-            echo "ERROR: Less than 12 GiB of free storage."
-            df -h "$RUNNER_TEMP"
+          AVAILABLE=$(df -PB1 "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+
+          if (( AVAILABLE < 12 * 1024 * 1024 * 1024 )); then
+            echo "ERROR: Insufficient runner storage."
             exit 1
           fi
 
-          echo "Downloading XSGI_A17_UI9.img..."
+          echo "Downloading XSGI..."
 
           wget \
             --progress=dot:giga \
@@ -70,37 +66,37 @@ jobs:
             -O "$IMG" \
             "$SOURCE_URL"
 
-          test -s "$IMG"
-
-          echo "Checking downloaded image..."
-
-          FILE_TYPE=$(file -b "$IMG")
-          echo "$FILE_TYPE"
-
-          if echo "$FILE_TYPE" | grep -qiE 'HTML|XML document'; then
-            echo "ERROR: Download returned a webpage instead of an image."
+          if [[ ! -s "$IMG" ]]; then
+            echo "ERROR: Downloaded image is empty."
             exit 1
           fi
 
-          ACTUAL_SHA256=$(sha256sum "$IMG" | awk '{print $1}')
+          echo "Checking file type..."
+          file "$IMG"
+
+          if file "$IMG" | grep -qiE 'HTML|XML document'; then
+            echo "ERROR: Download returned HTML instead of an image."
+            exit 1
+          fi
+
+          ACTUAL=$(sha256sum "$IMG" | awk '{print $1}')
 
           echo "Expected: $EXPECTED_SHA256"
-          echo "Actual:   $ACTUAL_SHA256"
+          echo "Actual:   $ACTUAL"
 
-          if [[ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]]; then
-            echo "ERROR: Original image checksum mismatch!"
+          if [[ "$ACTUAL" != "$EXPECTED_SHA256" ]]; then
+            echo "ERROR: Original SHA256 mismatch!"
             exit 1
           fi
 
-          IMAGE_BYTES=$(stat -c%s "$IMG")
-
-          echo "Original image verified."
-          echo "Original size: $IMAGE_BYTES bytes"
-
           printf '%s  XSGI_A17_UI9.img\n' \
-            "$EXPECTED_SHA256" > "$OUT/original.sha256"
+            "$EXPECTED_SHA256" \
+            > "$GITHUB_WORKSPACE/dist/original.sha256"
 
-      - name: Compress with Zstandard and split
+          echo "Original image verified!"
+          ls -lh "$IMG"
+
+      - name: Compress with Zstandard
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -108,7 +104,7 @@ jobs:
           IMG="$RUNNER_TEMP/XSGI_A17_UI9.img"
           OUT="$GITHUB_WORKSPACE/dist"
 
-          echo "Starting Zstandard compression..."
+          echo "Starting compression..."
 
           zstd -T2 -12 --check -c "$IMG" |
             split \
@@ -118,32 +114,34 @@ jobs:
               - "$OUT/XSGI_A17_UI9.img.zst.part-"
 
           shopt -s nullglob
-
           PARTS=( "$OUT"/XSGI_A17_UI9.img.zst.part-* )
 
           if (( ${#PARTS[@]} == 0 )); then
-            echo "ERROR: No compressed parts were generated."
+            echo "ERROR: No compressed parts found."
             exit 1
           fi
 
-          COMPRESSED_BYTES=$(du -cb "${PARTS[@]}" | tail -n 1 | awk '{print $1}')
-          ORIGINAL_BYTES=$(stat -c%s "$IMG")
+          ORIGINAL_SIZE=$(stat -c%s "$IMG")
+          COMPRESSED_SIZE=$(du -cb "${PARTS[@]}" | tail -n 1 | awk '{print $1}')
 
-          echo "Original:   $ORIGINAL_BYTES bytes"
-          echo "Compressed: $COMPRESSED_BYTES bytes"
-          echo "Parts:      ${#PARTS[@]}"
+          echo "Original: $ORIGINAL_SIZE bytes"
+          echo "Compressed: $COMPRESSED_SIZE bytes"
+          echo "Parts: ${#PARTS[@]}"
 
-          if (( COMPRESSED_BYTES >= ORIGINAL_BYTES )); then
-            echo "ERROR: Compression did not reduce the image size."
+          if (( COMPRESSED_SIZE >= ORIGINAL_SIZE )); then
+            echo "ERROR: Compression did not reduce size."
             exit 1
           fi
 
-          COMPRESSED_SHA=$(cat "${PARTS[@]}" | sha256sum | awk '{print $1}')
+          COMPRESSED_SHA=$(
+            cat "${PARTS[@]}" | sha256sum | awk '{print $1}'
+          )
 
           printf '%s  XSGI_A17_UI9.img.zst\n' \
-            "$COMPRESSED_SHA" > "$OUT/compressed.sha256"
+            "$COMPRESSED_SHA" \
+            > "$OUT/compressed.sha256"
 
-          echo "Verifying decompression against original..."
+          echo "Testing decompression..."
 
           ROUNDTRIP_SHA=$(
             cat "${PARTS[@]}" |
@@ -153,22 +151,22 @@ jobs:
           )
 
           if [[ "$ROUNDTRIP_SHA" != "$EXPECTED_SHA256" ]]; then
-            echo "ERROR: Compression verification failed!"
+            echo "ERROR: Decompressed image does not match original!"
             exit 1
           fi
 
-          echo "Compression and integrity verification passed!"
+          echo "SUCCESS: Image integrity verified!"
 
           cat > "$OUT/README.txt" <<EOF
           XSGI ONE UI 9 - COMPRESSED IMAGE
 
           Original: XSGI_A17_UI9.img
-          Compression: Zstandard
+          Format: Zstandard
           Compression level: 12
 
-          Original size: $ORIGINAL_BYTES bytes
-          Compressed size: $COMPRESSED_BYTES bytes
-          Number of parts: ${#PARTS[@]}
+          Original size: $ORIGINAL_SIZE bytes
+          Compressed size: $COMPRESSED_SIZE bytes
+          Parts: ${#PARTS[@]}
 
           Original SHA256:
           $EXPECTED_SHA256
@@ -176,27 +174,27 @@ jobs:
           Compressed SHA256:
           $COMPRESSED_SHA
 
-          TERMUX EXTRACTION:
+          EXTRACTION IN TERMUX:
 
-          1. Download ALL .part files and original.sha256.
-          2. Install zstd:
-             pkg install zstd coreutils
+          pkg install zstd coreutils
 
-          3. Enter the download folder.
+          Download all .part files and original.sha256.
 
-          4. Extract directly from the split archives:
-             cat XSGI_A17_UI9.img.zst.part-* | zstd -d -T2 -o XSGI_A17_UI9.img -
+          Navigate to the folder containing the files.
 
-          5. Verify the extracted image:
-             sha256sum -c original.sha256
+          cat XSGI_A17_UI9.img.zst.part-* | zstd -d -T2 -o XSGI_A17_UI9.img -
+
+          Verify:
+
+          sha256sum -c original.sha256
 
           The extracted image must match the original SHA256.
           EOF
 
-          echo "Generated files:"
+          echo "Compression summary:"
           ls -lh "$OUT"
 
-      - name: Publish private GitHub Release
+      - name: Publish GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -204,16 +202,26 @@ jobs:
           set -Eeuo pipefail
 
           TAG="xsgi-oneui9-zstd-${GITHUB_RUN_ID}"
+          OUT="$GITHUB_WORKSPACE/dist"
 
-          echo "Publishing compressed image..."
+          echo "Publishing release: $TAG"
 
           gh release create "$TAG" \
-            "$GITHUB_WORKSPACE"/dist/* \
+            "$OUT"/XSGI_A17_UI9.img.zst.part-* \
+            "$OUT/original.sha256" \
+            "$OUT/compressed.sha256" \
+            "$OUT/README.txt" \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "XSGI One UI 9 - Compressed Image" \
-            --notes-file "$GITHUB_WORKSPACE/dist/README.txt" \
+            --title "XSGI One UI 9 - Compressed GSI" \
+            --notes-file "$OUT/README.txt" \
             --prerelease
 
-          echo "Release created successfully."
-          echo "Tag: $TAG"
-          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Release published successfully!"
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+
+      - name: Cleanup original image
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/XSGI_A17_UI9.img"
+          echo "Temporary original image cleaned up."
