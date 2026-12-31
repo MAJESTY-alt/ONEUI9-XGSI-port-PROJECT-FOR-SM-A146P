@@ -1,0 +1,84 @@
+
+name: A146P Partition and GSI Analyzer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Read-only GSI analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget file e2fsprogs parted util-linux
+
+      - name: Download original GSI
+        run: |
+          mkdir -p report
+          wget -O XSGI_A17_UI9.img \
+            "https://sourceforge.net/projects/shortgsi/files/One%20UI/One%20UI%209/XSGI_A17_UI9.img/download"
+
+      - name: Verify original image
+        run: |
+          EXPECTED="5cd7c89e54a3fd6b5513ab814bb3d8be30a67c0306f9148dc0d4828295477366"
+          ACTUAL=$(sha256sum XSGI_A17_UI9.img | awk '{print $1}')
+          echo "Expected: $EXPECTED"
+          echo "Actual: $ACTUAL"
+          test "$EXPECTED" = "$ACTUAL"
+
+      - name: Analyze image
+        run: |
+          {
+            echo "=== IMAGE INFORMATION ==="
+            stat XSGI_A17_UI9.img
+            file XSGI_A17_UI9.img
+
+            echo "=== PARTITION TABLE ==="
+            sudo fdisk -l XSGI_A17_UI9.img || true
+            sudo parted -s XSGI_A17_UI9.img print || true
+
+            echo "=== FILESYSTEM INFORMATION ==="
+            sudo dumpe2fs -h XSGI_A17_UI9.img || true
+
+            echo "=== READ-ONLY FILESYSTEM CHECK ==="
+            sudo e2fsck -fn XSGI_A17_UI9.img || true
+
+            echo "=== ROOT DIRECTORY ==="
+            sudo debugfs -R 'ls -l /' XSGI_A17_UI9.img || true
+
+            echo "=== BUILD PROPERTIES ==="
+            sudo debugfs -R 'cat /system/build.prop' XSGI_A17_UI9.img 2>/dev/null |
+              grep -E '^(ro.build.version.(release|sdk|incremental)|ro.treble.enabled)=' || true
+          } > report/gsi_filesystem_report.txt 2>&1
+
+      - name: Generate feasibility report
+        run: |
+          cat > report/fastboot_feasibility.txt <<'EOF'
+          DEVICE: Samsung Galaxy A14 5G SM-A146P
+
+          GSI: One UI 9 Android 17
+
+          Fastboot installation: UNTESTED
+
+          This workflow inspects the GSI image only.
+          It does not establish the live device partition layout.
+
+          Additional device firmware partition metadata is required
+          before determining whether permanent installation is feasible.
+
+          No device partitions were modified.
+          EOF
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: A146P-GSI-Analysis-Reports
+          path: report/
+          retention-days: 30
