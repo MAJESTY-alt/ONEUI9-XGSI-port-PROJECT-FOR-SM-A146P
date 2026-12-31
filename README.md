@@ -1,0 +1,1 @@
+Experimental One UI 9 (Android 17) GSI port and compatibility project for the Samsung Galaxy A14 5G (SM-A146P), focused on device adaptation, hardware compatibility, stability, and performance testing.
